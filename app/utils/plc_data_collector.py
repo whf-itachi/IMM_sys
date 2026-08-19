@@ -11,6 +11,14 @@ PLC_IP = '192.168.3.1'  # 默认PLC IP地址
 PLC_RACK = 0            # PLC机架号
 PLC_SLOT = 1            # PLC插槽号
 
+# 不需要发送钉钉通知的告警集合（仅这些告警出现时不发送钉钉通知）
+ALARM_NO_DINGTALK = {
+    "叶片ID为空",                   # ErrWord0 bit15
+    "铣磨深度大于 3.5mm，需要确认",  # ErrWord6 bit12
+    "支腿未下落",                   # ErrWord0 bit14
+    "主电源丢失",                   # ErrWord0 bit8
+}
+
 class PLCDataCollector:
     """
     PLC数据采集器，运行在独立线程中
@@ -115,21 +123,29 @@ class PLCDataCollector:
             logger.error(f"连接MQTT服务器失败: {e}")
             return False
 
-    def send_alarm_events(self, alarm_descriptions):
-        """发送报警事件到物联网平台"""
+    def send_alarm_events(self, alarm_descriptions, notify_dingtalk=True):
+        """发送报警事件到物联网平台
+
+        Args:
+            alarm_descriptions: 当前激活的告警描述列表
+            notify_dingtalk: 是否需要发送钉钉通知。
+                仅当存在非免通知告警（不在 ALARM_NO_DINGTALK 中）时为 True，
+                物联网平台据此判断是否真正下发钉钉通知。
+        """
         try:
             # 将报警描述转换为markdown格式的富文本字符串
             alarms_markdown = "\n".join([f"- {desc}" for desc in sorted(alarm_descriptions)])
 
-            # 创建报警事件数据 - 发送当前所有激活的报警
+            # 创建报警事件数据 - 发送当前所有激活的报警，并附带钉钉通知判断字段
             alarm_event_data = {
-                "alarms": alarms_markdown
+                "alarms": alarms_markdown,
+                "notify_dingtalk": notify_dingtalk,
             }
 
             # 发送报警事件
             result = self.mqtt_publisher.publish_event("alarm_log", alarm_event_data)
             if result:
-                logger.info(f"报警事件成功发送到物联网平台: {sorted(list(alarm_descriptions))}")
+                logger.info(f"报警事件成功发送到物联网平台(notify_dingtalk={notify_dingtalk}): {sorted(list(alarm_descriptions))}")
             else:
                 logger.error(f"发送报警事件到物联网平台失败: {sorted(list(alarm_descriptions))}")
 
@@ -210,6 +226,7 @@ class PLCDataCollector:
         logger.info("开始报警数据采集循环")
 
         previous_activated_bits = set()
+        error_flag = False
         consecutive_errors = 0
 
         while self.running_event.is_set() and not self._shutting_down:
@@ -227,13 +244,30 @@ class PLCDataCollector:
 
                 # 检查激活的位是否发生了变化
                 if current_activated_bits != previous_activated_bits:
-                    previous_activated_bits = current_activated_bits
-
                     # 第二步：在ALARM_MAPPING_DICT查询该值对应的报警描述并返回为数组
                     alarm_descriptions = self.get_alarm_descriptions_from_bits(activated_bits)
 
-                    # 第三步：调用mqtt方法发送事件到物联网平台
-                    self.send_alarm_events(alarm_descriptions)
+                    # 提取需要发送钉钉通知 的 告警信息
+                    current_relevant = {
+                        d for d in alarm_descriptions if d not in ALARM_NO_DINGTALK
+                    }
+                    previous_relevant = {
+                        d for d in self.get_alarm_descriptions_from_bits(list(previous_activated_bits))
+                        if d not in ALARM_NO_DINGTALK
+                    }
+
+                    notify_dingtalk = current_relevant != previous_relevant
+                    if error_flag and not current_activated_bits:  # 之前有过重大告警，现在恢复为空，需要进行通知
+                        notify_dingtalk = True
+                        error_flag = False
+
+                    # 第三步：调用mqtt方法发送事件到物联网平台（携带钉钉通知判断字段）
+                    self.send_alarm_events(alarm_descriptions, notify_dingtalk=notify_dingtalk)
+
+                    previous_activated_bits = current_activated_bits
+
+                    if current_relevant:
+                        error_flag = True
                 else:
                     logger.debug("报警状态无变化，跳过处理")
 
