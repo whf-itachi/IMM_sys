@@ -139,7 +139,7 @@ class PLCDataCollector:
             # 创建报警事件数据 - 发送当前所有激活的报警，并附带钉钉通知判断字段
             alarm_event_data = {
                 "alarms": alarms_markdown,
-                "notify_dingtalk": notify_dingtalk,
+                "notify_dingtalk": str(notify_dingtalk),
             }
 
             # 发送报警事件
