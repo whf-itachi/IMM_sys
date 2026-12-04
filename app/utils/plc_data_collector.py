@@ -19,6 +19,46 @@ ALARM_NO_DINGTALK = {
     "主电源丢失",                   # ErrWord0 bit8
 }
 
+# 需要在钉钉通知中以红字显示的告警（只标对应告警行，不改整条消息）
+# 按 ALARM_MAPPING_DICT 中的描述匹配；用户口径与映射文案不一致时以映射文案为准：
+#   "除尘系统故障"   -> "真空除尘系统压力异常"（ErrWord0 bit5）
+#   "润滑系统油位低" -> "润化系统油位低"（ErrWord0 bit1，映射原文为"润化"）
+ALARM_RED_DINGTALK = {
+    "真空除尘系统压力异常",  # ErrWord0 bit5
+    "电源相序故障",          # ErrWord0 bit0
+    "润化系统油位低",        # ErrWord0 bit1
+}
+
+
+def _validate_alarm_policy_sets():
+    """启动自检：策略集合中的描述必须存在于映射中，且两类集合不得重叠。"""
+    all_descriptions = {
+        desc
+        for bit_map in ALARM_MAPPING_DICT.values()
+        for desc in bit_map.values()
+    }
+    for name, policy_set in (
+        ("ALARM_NO_DINGTALK", ALARM_NO_DINGTALK),
+        ("ALARM_RED_DINGTALK", ALARM_RED_DINGTALK),
+    ):
+        unknown = policy_set - all_descriptions
+        if unknown:
+            logger.error(f"{name} 中的描述未在 ALARM_MAPPING_DICT 中定义: {sorted(unknown)}")
+    overlap = ALARM_NO_DINGTALK & ALARM_RED_DINGTALK
+    if overlap:
+        logger.error(f"ALARM_NO_DINGTALK 与 ALARM_RED_DINGTALK 存在重叠: {sorted(overlap)}")
+
+
+_validate_alarm_policy_sets()
+
+
+def format_alarm_description(desc):
+    """把单条告警格式化为钉钉 markdown 列表行；红字只作用于命中告警的描述。"""
+    if desc in ALARM_RED_DINGTALK:
+        return f'- <font color="#FF0000">{desc}</font>'
+    return f"- {desc}"
+
+
 class PLCDataCollector:
     """
     PLC数据采集器，运行在独立线程中
@@ -126,6 +166,9 @@ class PLCDataCollector:
     def send_alarm_events(self, alarm_descriptions, notify_dingtalk=True):
         """发送报警事件到物联网平台
 
+        alarms 字段就是最终钉钉正文，物联网平台原样转发，因此样式在此处生成。
+        命中 ALARM_RED_DINGTALK 的告警只把该行描述包红字标签，其余行原样。
+
         Args:
             alarm_descriptions: 当前激活的告警描述列表
             notify_dingtalk: 是否需要发送钉钉通知。
@@ -133,8 +176,10 @@ class PLCDataCollector:
                 物联网平台据此判断是否真正下发钉钉通知。
         """
         try:
-            # 将报警描述转换为markdown格式的富文本字符串
-            alarms_markdown = "\n".join([f"- {desc}" for desc in sorted(alarm_descriptions)])
+            # 逐行格式化：红字告警只标自身，整条消息结构不变
+            alarms_markdown = "\n".join(
+                format_alarm_description(desc) for desc in sorted(alarm_descriptions)
+            )
 
             # 创建报警事件数据 - 发送当前所有激活的报警，并附带钉钉通知判断字段
             alarm_event_data = {
